@@ -166,6 +166,9 @@ mut reaction_flow_phases: list[float] = [0.0] * len(reactions)
 # クリックで選ばれた化学種の番号（species_pool の並びでの位置）。None なら何も選ばれていない
 mut selected_species_index: Option[int] = None
 
+# 左ボタンのドラッグで持ち上げている化学種（update_mouse が更新する。持っている間はばねで動かさず、影を付けて最も手前に描く）
+mut species_drag = cg.SpeciesDrag()
+
 # set_center_potential — 中心電位のスライダーが動いたときに controls.apply_changes() から呼ばれ、center_potential を書き換える
 #   value: スライダーの新しい値 [V]
 # 例: set_center_potential(-0.2)
@@ -244,15 +247,21 @@ fn draw_status() -> None:
     rl.draw_text(time_line.encode("utf-8"), 20, 72, 16, rl.Color(40, 40, 40, 255))
 
 
-# update_selection — 左ボタンが押されたフレームなら、クリックされた化学種の番号を selected_species_index に入れる
-#   （重なった円では最も手前のもの。どれにも重ならなければ None にして選択を外す）
-#   drawn_species: このフレームで描く化学種の並び（species_pool）
+# update_mouse — 左ボタンで化学種を選び、ドラッグで持ち上げて動かす（1 フレーム 1 回、advance_spring_layout より先に呼ぶ）
+#   ・押したフレーム: 押した点の化学種（重なった円では最も手前）を選んで持ち上げる。どれにも重ならなければ選択を外す
+#   ・押している間: 持ち上げた化学種をマウスに付いて動かす（窓の外へは出さない）
+#   ・離したら: 離す（速度 0 から、ばねと反発の力で動き出す）
 #   screen_width, screen_height: 窓の幅・高さ [pixel]
-# 例: update_selection(species_pool, rl.get_screen_width(), rl.get_screen_height())
-fn update_selection(let drawn_species: list[cg.Species], let screen_width: int, let screen_height: int) -> None:
+#   selected_species_index・species_drag・species_pool（持ち上げた化学種の位置と速度）を書き換える
+# 例: update_mouse(rl.get_screen_width(), rl.get_screen_height())
+fn update_mouse(let screen_width: int, let screen_height: int) -> None:
+    let mouse = rl.get_mouse_position() mustbe rl.Vector2
     if rl.is_mouse_button_pressed(rlc.MOUSE_BUTTON_LEFT):
-        let mouse = rl.get_mouse_position() mustbe rl.Vector2
-        selected_species_index = cg.find_species_at(drawn_species, mouse, screen_width, screen_height)
+        selected_species_index = species_drag.press(species_pool, mouse, screen_width, screen_height)
+    elif rl.is_mouse_button_down(rlc.MOUSE_BUTTON_LEFT):
+        species_drag.drag_to(species_pool, mouse, screen_width, screen_height)
+    else:
+        species_drag.release()
 
 
 # open_history_window — 時系列の窓を開き、電位・ファラデー電流・化学種の量の 3 枚のグラフを上から足す
@@ -353,9 +362,9 @@ while running:
     advance_reaction_flows(rl.get_frame_time())
     let screen_width = rl.get_screen_width()
     let screen_height = rl.get_screen_height()
-    # 反応のばねで、化学種と反応の中心の 力 → 速度 → 位置 を 1 フレーム分進める（半径は今の量で決まる）
-    cg.advance_spring_layout(species_pool, reactions, rl.get_frame_time(), screen_width, screen_height)
-    update_selection(species_pool, screen_width, screen_height)
+    update_mouse(screen_width, screen_height)   # クリックで化学種を選び、ドラッグで持ち上げて動かす
+    # 反応のばねで、化学種と反応の中心の 力 → 速度 → 位置 を 1 フレーム分進める（半径は今の量で決まる。持ち上げている化学種は動かさない）
+    cg.advance_spring_layout(species_pool, reactions, rl.get_frame_time(), screen_width, screen_height, species_drag.get_held_index())
     show_histories(plots)            # 記録した点を時系列の窓へ送る（クリックで選ばれた化学種が替われば 3 枚目を替える。待たない）
     show_total_spectrum(spectrum_plot)   # 今の量でスペクトルの総和を計算してスペクトルの窓へ送る（待たない）
     rl.begin_drawing()
@@ -363,7 +372,7 @@ while running:
     rl.draw_text("graph_visualizer".encode("utf-8"), 20, 20, 24, rl.Color(40, 40, 40, 255))
     draw_status()
     draw_reactions(screen_width, screen_height)     # 矢印を先に描き、化学種の円と文字を上に重ねる
-    cg.draw_species_list(species_pool, selected_species_index, screen_width, screen_height)
+    cg.draw_species_list(species_pool, selected_species_index, screen_width, screen_height, species_drag.get_held_index())
     rl.end_drawing()
     running = not rl.window_should_close()
 

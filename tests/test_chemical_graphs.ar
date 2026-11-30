@@ -19,6 +19,8 @@
 #      運動量の和は 0・長いフレームは頭打ち・減衰してばねと反発のつり合いに落ち着く・化学種が無ければ ValueError
 #      反発: -2 乗と -6 乗の項の和（遠いと -2 乗、近いと -6 乗が主）・頭打ち・向き・つながっていない 2 つは離れ、
 #      軽いほうが質量の比だけ速い
+#   8. マウスで持ち上げる: 押した化学種を持ち上げて止め、押したときのずれを保ってマウスに付いて動き、窓の外へは出ない。
+#      離せば持たない。持ち上げている化学種はばねで動かず、ほかには力を及ぼす。描くと影が付いて最も手前に来る
 # 期待と違えば RuntimeError を raise して非 0 で終わる。
 
 # ⚠ rl は cg より先に import する。raylib_bridge を import するモジュール（cg）を先に import すると、このファイルで構造体を
@@ -453,12 +455,116 @@ fn check_spring_layout() -> None:
         raised_value_error = True
     expect_true(raised_value_error, "a reaction species missing from the list is ValueError")
 
+# ---- マウスで持ち上げて動かす（窓は使わない。マウスの位置は引数で渡す）----
+
+# center_is — 化学種の円の中心が (x, y) [pixel] か（SPRING_TOLERANCE 以内）
+#   species: 化学種、x, y: 期待する中心
+# 例: center_is(species_list[0], 300.0, 400.0)
+fn center_is(let species: cg.Species, let x: float, let y: float) -> bool:
+    let center = species.get_screen_center(WINDOW_WIDTH, WINDOW_HEIGHT)
+    return abs(center.x - x) <= SPRING_TOLERANCE and abs(center.y - y) <= SPRING_TOLERANCE
+
+# movable_scene_species — scene_species と同じ並び・位置・量の化学種を mut で作る（let で作ると写しも不変で、持ち上げて動かせない）
+#   戻り値: [H2, H_ads, vacancy]
+# 例: mut species_list = movable_scene_species()
+fn movable_scene_species() -> list[cg.Species]:
+    mut h2 = cg.Solute(name = "H2", pos = cg.Position(0.25, 0.5), quantity = 1.0, color = BLUE_COLOR, is_const = True)
+    mut h_ads = cg.Adsorbate(name = "H_ads", pos = cg.Position(0.75, 0.5), quantity = 0.01, color = ORANGE_COLOR)
+    mut vacancy = cg.Adsorbate(name = "vacancy", pos = cg.Position(0.5, 0.15), quantity = 0.0, color = BLUE_COLOR)
+    mut scene: list[cg.Species] = [h2, h_ads, vacancy]
+    return scene
+
+# check_species_drag — 8. 押した化学種を持ち上げ、押したときのずれを保ってマウスに付いて動き、窓の外へは出ず、離せば止める。
+#   持ち上げている化学種はばねで動かず、ほかの化学種には力を及ぼす
+# 例: check_species_drag()
+fn check_species_drag() -> None:
+    let from_screen = cg.position_from_screen(rl.Vector2(80.0, 540.0), WINDOW_WIDTH, WINDOW_HEIGHT).to_screen(WINDOW_WIDTH, WINDOW_HEIGHT)
+    expect_true(abs(from_screen.x - 80.0) <= SPRING_TOLERANCE and abs(from_screen.y - 540.0) <= SPRING_TOLERANCE, "position_from_screen is the inverse of to_screen")
+    let outside = cg.position_from_screen(rl.Vector2(-50.0, 900.0), WINDOW_WIDTH, WINDOW_HEIGHT).to_screen(WINDOW_WIDTH, WINDOW_HEIGHT)
+    expect_true(outside.x == 0.0 and outside.y == 600.0, "position_from_screen keeps a point outside the window on its edge")
+    expect_true(not cg.is_same_index(None, 0) and cg.is_same_index(2, 2) and not cg.is_same_index(2, 1), "is_same_index compares an Option[int] with an int")
+
+    # H2（中心 (200, 300)・半径 100）、H_ads（中心 (600, 300)・半径 25）、vacancy（中心 (400, 90)・半径 10）
+    mut species_list = movable_scene_species()
+    mut species_drag = cg.SpeciesDrag()
+    expect_true(species_drag.get_held_index() is None, "a new SpeciesDrag holds nothing")
+    expect_true(found_index_is(species_drag.press(species_list, rl.Vector2(230.0, 320.0), WINDOW_WIDTH, WINDOW_HEIGHT), 0), "pressing on H2 returns its index 0")
+    expect_true(found_index_is(species_drag.get_held_index(), 0), "after the press H2 is held")
+    expect_true(center_is(species_list[0], 200.0, 300.0), "the press itself does not move the circle (grabbed 30 px right, 20 px below its center)")
+    species_drag.drag_to(species_list, rl.Vector2(330.0, 420.0), WINDOW_WIDTH, WINDOW_HEIGHT)
+    expect_true(center_is(species_list[0], 300.0, 400.0), "dragging moves the center with the mouse, keeping the grab offset")
+    expect_true(center_is(species_list[1], 600.0, 300.0), "dragging moves only the held species")
+    species_drag.drag_to(species_list, rl.Vector2(-100.0, 900.0), WINDOW_WIDTH, WINDOW_HEIGHT)
+    expect_true(center_is(species_list[0], 0.0, 600.0), "dragging outside the window leaves the center on the window edge")
+    species_drag.release()
+    expect_true(species_drag.get_held_index() is None, "release lets the species go")
+    species_drag.drag_to(species_list, rl.Vector2(400.0, 300.0), WINDOW_WIDTH, WINDOW_HEIGHT)
+    expect_true(center_is(species_list[0], 0.0, 600.0), "drag_to without a held species does nothing")
+    expect_true(species_drag.press(species_list, rl.Vector2(780.0, 20.0), WINDOW_WIDTH, WINDOW_HEIGHT) is None, "pressing on no circle returns None")
+    expect_true(species_drag.get_held_index() is None, "pressing on no circle holds nothing")
+
+    # 反応の場面（A → 中心 → B）: 1 フレーム動かして速度を付けてから A を持ち上げる
+    mut moving_species = reaction_scene_species()
+    mut moving_reactions: list[cg.Reaction] = [make_scene_reaction()]
+    cg.advance_spring_layout(moving_species, moving_reactions, FRAME_SECONDS, WINDOW_WIDTH, WINDOW_HEIGHT)
+    expect_true(moving_species[0].get_velocity().x > 0.0, "before the press A is moving")
+    let a_center = moving_species[0].get_screen_center(WINDOW_WIDTH, WINDOW_HEIGHT)
+    mut reaction_drag = cg.SpeciesDrag()
+    expect_true(found_index_is(reaction_drag.press(moving_species, a_center, WINDOW_WIDTH, WINDOW_HEIGHT), 0), "pressing on A holds it")
+    expect_true(moving_species[0].get_velocity().x == 0.0 and moving_species[0].get_velocity().y == 0.0, "the press stops the held species (velocity 0)")
+    let b_velocity_before = moving_species[1].get_velocity().x
+    cg.advance_spring_layout(moving_species, moving_reactions, FRAME_SECONDS, WINDOW_WIDTH, WINDOW_HEIGHT, reaction_drag.get_held_index())
+    expect_true(center_is(moving_species[0], a_center.x, a_center.y), "the spring layout does not move the held species")
+    expect_true(moving_species[0].get_velocity().x == 0.0, "the held species keeps velocity 0")
+    expect_true(moving_species[1].get_velocity().x < b_velocity_before, "the other species still feels the spring (B speeds toward the center)")
+    expect_true(moving_reactions[0].get_velocity().x != 0.0, "the reaction center still feels the held species' spring")
+    reaction_drag.release()
+    cg.advance_spring_layout(moving_species, moving_reactions, FRAME_SECONDS, WINDOW_WIDTH, WINDOW_HEIGHT, reaction_drag.get_held_index())
+    expect_true(moving_species[0].get_velocity().x > 0.0, "after release the species moves again by the spring")
+
+# ---- 持ち上げた化学種の描画（窓 800 x 600）----
+# 大きい青い円 "large"（中心 (400, 300)・半径 100）の上に、小さい橙の円 "small"（中心 (440, 300)・半径 12.5）が重なる並び [large, small]
+#   印なし・lifted_index 0 で描くと、large が影を付けて最も手前に来る
+
+# check_lifted_scene — lifted_index 0 で [large, small] を描いたフレームの画素を確かめる（end_drawing の前に呼ぶ）
+# 例: check_lifted_scene()
+fn check_lifted_scene() -> None:
+    expect_pixel(440, 292, BLUE_COLOR, "the lifted large circle is drawn over the small one that came later in the list")
+    let shadow_pixel = rl.read_screen_pixel(504, 306) mustbe rl.Color   # large の外（中心から 104 px）・影の中（影の中心から 98 px）
+    let shadow_text = str(shadow_pixel.r) + "," + str(shadow_pixel.g) + "," + str(shadow_pixel.b)
+    expect_true(shadow_pixel.r < BACKGROUND_COLOR.r - 30 and shadow_pixel.r == shadow_pixel.g and shadow_pixel.g == shadow_pixel.b, "a gray shadow is drawn down-right of the lifted circle: " + shadow_text)
+    expect_pixel(296, 294, BACKGROUND_COLOR, "no shadow on the up-left side beyond the circle")
+
+# draw_lifted_frames — [large, small] を lifted_index 0 で FRAME_COUNT フレーム描き、最後のフレームで check_lifted_scene を呼ぶ。
+#   lifted_index なしなら small が手前のままで影も無いことも確かめる
+# 例: draw_lifted_frames()
+fn draw_lifted_frames() -> None:
+    let large = cg.Solute(name = "large", pos = cg.Position(0.5, 0.5), quantity = 1.0, color = BLUE_COLOR, is_const = True)
+    let small = cg.Adsorbate(name = "small", pos = cg.Position(0.55, 0.5), quantity = 0.001, color = ORANGE_COLOR)
+    let overlapping: list[cg.Species] = [large, small]
+    mut frame_index = 0
+    while frame_index < FRAME_COUNT:
+        rl.begin_drawing()
+        rl.clear_background(BACKGROUND_COLOR)
+        cg.draw_species_list(overlapping, None, WINDOW_WIDTH, WINDOW_HEIGHT, 0)
+        if frame_index == FRAME_COUNT - 1:
+            check_lifted_scene()
+        rl.end_drawing()
+        frame_index += 1
+    rl.begin_drawing()
+    rl.clear_background(BACKGROUND_COLOR)
+    cg.draw_species_list(overlapping, None, WINDOW_WIDTH, WINDOW_HEIGHT)
+    expect_pixel(440, 292, ORANGE_COLOR, "without lifted_index the later small circle stays in front")
+    expect_pixel(504, 306, BACKGROUND_COLOR, "without lifted_index there is no shadow")
+    rl.end_drawing()
+
 # ---- 本体 ----
 check_radius()
 check_position()
 check_hit_test()
 check_arrow_scaling()
 check_spring_layout()
+check_species_drag()
 
 rl.set_trace_log_level(rlc.LOG_WARNING)
 rl.set_config_flags(rlc.FLAG_WINDOW_HIDDEN)
@@ -469,5 +575,6 @@ draw_scene_frames(0)
 draw_scene_frames(None)
 check_index_out_of_range()
 draw_reaction_frames()
+draw_lifted_frames()
 rl.close_window()
 print("all chemical_graphs checks passed")

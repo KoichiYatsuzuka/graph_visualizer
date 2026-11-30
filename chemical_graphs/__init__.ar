@@ -15,6 +15,7 @@ const LABEL_BRIGHTNESS_THRESHOLD = 150.0    # 塗りの明るさ（0〜255）が
 const HIGHLIGHT_MARK_TEXT = "[clicked]"     # クリックされた化学種の円の上に描く印（raylib の既定のフォントは ASCII だけ）
 const HIGHLIGHT_MARK_FONT_SIZE = 20         # 印の文字の大きさ [pixel]
 const HIGHLIGHT_MARK_GAP = 4                # 円の縁と印の間 [pixel]
+const LIFT_SHADOW_OFFSET = 6.0              # マウスで持ち上げた円の影を右下へずらす距離 [pixel]
 
 # ---- 反応を矢印で描くときの太さ・流れる速さ・形 ----
 # 速度定数・反応速度の log10 を SCALE_LOWER_VALUE〜SCALE_UPPER_VALUE の間で線形に写す（範囲の外は端の値のまま）
@@ -53,6 +54,7 @@ let CANVAS_BACKGROUND_COLOR = rl.Color(245, 245, 245, 255)  # 化学種を描く
 let DARK_LABEL_COLOR = rl.Color(30, 30, 30, 255)        # 明るい塗りの上の文字の色
 let LIGHT_LABEL_COLOR = rl.Color(255, 255, 255, 255)    # 暗い塗りの上の文字の色
 let HIGHLIGHT_MARK_COLOR = rl.Color(200, 0, 0, 255)     # クリックされた印の色
+let LIFT_SHADOW_COLOR = rl.Color(0, 0, 0, 70)           # マウスで持ち上げた円の影の色（半透明の黒）
 
 # radius_for_quantity — 化学種の量から、描く円の半径 [pixel] を決める
 #   quantity: 化学種の量。1 で FULL_QUANTITY_RADIUS（100）、1/10 になるごとに半径は半分（0.1 で 50、0.01 で 25、0.001 で 12.5）
@@ -177,6 +179,19 @@ class Position:
     fn __cast__[rl.Position_CPP](let self) -> rl.Position_CPP:
         return rl.Position_CPP(self.x, self.y)
 
+# clamped — value を lower 以上 upper 以下に寄せた値を返す（lower <= upper のこと）
+# 例: clamped(-5.0, 0.0, 800.0)   # 0.0
+fn clamped(let value: float, let lower: float, let upper: float) -> float:
+    return min(max(value, lower), upper)
+
+# position_from_screen — 窓の中のピクセルの座標を、窓の大きさに対する割合の位置にする（Position.to_screen の逆）
+#   point: 窓の中の座標 [pixel]（左上が (0, 0)）。窓の外なら窓の縁に寄せる
+#   screen_width, screen_height: 窓の幅・高さ [pixel]
+#   戻り値: Position(x / screen_width, y / screen_height)（x, y は 0〜1 に収まる）
+# 例: position_from_screen(rl.Vector2(80.0, 540.0), 800, 600)   # Position(0.1, 0.9)
+fn position_from_screen(let point: rl.Vector2, let screen_width: int, let screen_height: int) -> Position:
+    return Position(clamped(point.x / screen_width, 0.0, 1.0), clamped(point.y / screen_height, 0.0, 1.0))
+
 # Species — 化学種。量（quantity）に応じた大きさの円として描き、クリックされた点が円に重なるかを判定できる
 #   メンバー:
 #     name: str（public・不変）— 化学種の名前（円の中心に描く。ASCII）
@@ -196,6 +211,8 @@ class Position:
 #     get_peak_set() -> spc.PeakSet — 吸収ピークの集まり（既定は空 = 吸収しない。Adsorbate は作るときに渡したもの）
 #     get_velocity() -> rl.Vector2 — 速度
 #     move_by_force(force_x, force_y, time_step, screen_width, screen_height) -> None — 力で速度と位置を進める
+#     hold_at_screen_point(point, screen_width, screen_height) -> None — 中心を窓の中の点に置き、速度を 0 にする（マウスで持ち上げる）
+#     draw_lift_shadow(screen_width, screen_height) -> None — 持ち上げた円の影を描く
 # 例: mut h2 = Solute(name = "H2", pos = Position(0.5, 0.5), quantity = 0.1, color = rl.Color(0, 121, 241, 255), is_const = True)
 #     h2.get_radius()   # 50.0（の近く）
 trait Species:
@@ -308,6 +325,24 @@ trait Species:
         self.velocity_x = next_velocity(self.velocity_x, force_x, mass, time_step)
         self.velocity_y = next_velocity(self.velocity_y, force_y, mass, time_step)
         self.pos = self.pos.moved_by_pixels(self.velocity_x * time_step, self.velocity_y * time_step, screen_width, screen_height)
+
+    # hold_at_screen_point — 円の中心を窓の中の点 point に置き、速度を 0 にする（マウスで持ち上げている間、毎フレーム呼ぶ）。⚠ self を書き換える
+    #   point: 中心を置く位置 [pixel]。窓の外なら窓の縁に寄せる（中心は窓の中に残る）
+    #   screen_width, screen_height: 窓の幅・高さ [pixel]
+    #   離した後は速度 0 から、ばねと反発の力で動き出す。
+    # 例: species_list[0].hold_at_screen_point(rl.Vector2(300.0, 200.0), 1100, 700)
+    fn hold_at_screen_point(mut self, let point: rl.Vector2, let screen_width: int, let screen_height: int) -> None:
+        self.pos = position_from_screen(point, screen_width, screen_height)
+        self.velocity_x = 0.0
+        self.velocity_y = 0.0
+
+    # draw_lift_shadow — 持ち上げた円の影（LIFT_SHADOW_COLOR の円を右下へ LIFT_SHADOW_OFFSET ずらしたもの）を描く
+    #   （begin_drawing と end_drawing の間、この化学種の円より先に呼ぶ）
+    #   screen_width, screen_height: 窓の幅・高さ [pixel]
+    # 例: species.draw_lift_shadow(rl.get_screen_width(), rl.get_screen_height())
+    fn draw_lift_shadow(let self, let screen_width: int, let screen_height: int) -> None:
+        let center = self.get_screen_center(screen_width, screen_height)
+        rl.draw_filled_circle(center.x + LIFT_SHADOW_OFFSET, center.y + LIFT_SHADOW_OFFSET, self.get_radius(), LIFT_SHADOW_COLOR)
 
     protected:
     mut quantity: float
@@ -675,16 +710,99 @@ fn find_species_at(let species_list: list[Species], let point: rl.Vector2, let s
         index -= 1
     return None
 
+# is_same_index — 番号 maybe_index（None かもしれない）が index と同じか
+#   戻り値: maybe_index が None なら False
+# 例: is_same_index(None, 0)   # False
+fn is_same_index(let maybe_index: Option[int], let index: int) -> bool:
+    if maybe_index is not None:
+        return maybe_index == index
+    return False
+
+# SpeciesDrag — マウスで化学種を持ち上げて動かす操作の状態（左ボタンを押した化学種を、離すまでマウスに付いて動かす）
+#   メンバー:
+#     held_index: Option[int]（private）— 持ち上げている化学種の番号（species_list での位置）。None なら持っていない
+#     grab_offset_x, grab_offset_y: float（private）— 押した点から円の中心までのずれ [pixel]
+#                                   （円の縁をつまんでも、中心がマウスの位置へ飛ばないように）
+#     press(species_list, point, screen_width, screen_height) -> Option[int] — 押した点の化学種を持ち上げ、その番号を返す
+#     drag_to(species_list, point, screen_width, screen_height) -> None — 持ち上げている化学種をマウスに付いて動かす
+#     release() -> None — 離す
+#     get_held_index() -> Option[int] — 持ち上げている化学種の番号（None なら持っていない）
+# 例（1 フレーム 1 回）:
+#   mut species_drag = SpeciesDrag()
+#   if rl.is_mouse_button_pressed(rlc.MOUSE_BUTTON_LEFT):
+#       selected_species_index = species_drag.press(species_pool, mouse, screen_width, screen_height)
+#   elif rl.is_mouse_button_down(rlc.MOUSE_BUTTON_LEFT):
+#       species_drag.drag_to(species_pool, mouse, screen_width, screen_height)
+#   else:
+#       species_drag.release()
+class SpeciesDrag:
+    private:
+    mut held_index: Option[int]
+    mut grab_offset_x: float
+    mut grab_offset_y: float
+
+    public:
+    # __init__ — 何も持っていない状態で作る
+    # 例: mut species_drag = SpeciesDrag()
+    fn __init__(mut self) -> Self:
+        self.held_index = None
+        self.grab_offset_x = 0.0
+        self.grab_offset_y = 0.0
+        return self
+
+    # press — 左ボタンを押した点 point に重なる化学種（最も手前。find_species_at）を持ち上げ、その場で止める（速度 0）
+    #   species_list: 化学種の並び（main.ar の species_pool）。⚠ 持ち上げた化学種の速度が書き換わる
+    #   point: 押した点 [pixel]
+    #   screen_width, screen_height: 窓の幅・高さ [pixel]
+    #   戻り値: 持ち上げた化学種の番号。どれにも重ならなければ None（何も持たない）
+    # 例: selected_species_index = species_drag.press(species_pool, mouse, 1100, 700)
+    fn press(mut self, mut species_list: list[Species], let point: rl.Vector2, let screen_width: int, let screen_height: int) -> Option[int]:
+        let found_index = find_species_at(species_list, point, screen_width, screen_height)
+        self.held_index = found_index
+        if found_index is not None:
+            let center = species_list[found_index].get_screen_center(screen_width, screen_height)
+            self.grab_offset_x = center.x - point.x
+            self.grab_offset_y = center.y - point.y
+            species_list[found_index].hold_at_screen_point(center, screen_width, screen_height)
+        return found_index
+
+    # drag_to — 持ち上げている化学種の中心を、マウスの位置 point + 押したときのずれ に置く（何も持っていなければ何もしない）
+    #   species_list: press に渡したものと同じ並び。⚠ 持ち上げた化学種の位置と速度が書き換わる
+    #   point: マウスの位置 [pixel]（窓の外なら、中心は窓の縁に寄せる）
+    #   screen_width, screen_height: 窓の幅・高さ [pixel]
+    # 例: species_drag.drag_to(species_pool, mouse, 1100, 700)
+    fn drag_to(let self, mut species_list: list[Species], let point: rl.Vector2, let screen_width: int, let screen_height: int) -> None:
+        let held_index = self.held_index
+        if held_index is not None:
+            let target = rl.Vector2(point.x + self.grab_offset_x, point.y + self.grab_offset_y)
+            species_list[held_index].hold_at_screen_point(target, screen_width, screen_height)
+
+    # release — 持ち上げている化学種を離す（何も持っていなければ何もしない）。離した化学種は速度 0 から動き出す
+    # 例: species_drag.release()
+    fn release(mut self) -> None:
+        self.held_index = None
+
+    # get_held_index — 持ち上げている化学種の番号（None なら持っていない）
+    # 例: cg.advance_spring_layout(species_pool, reactions, dt, 1100, 700, species_drag.get_held_index())
+    fn get_held_index(let self) -> Option[int]:
+        return self.held_index
+
 # draw_species_list — 化学種を並びの順に円で描き（後ろほど手前）、highlighted_index の化学種にクリックされた印を描く
 #   （begin_drawing と end_drawing の間で呼ぶ）
 #   species_list: 描く順に並べた化学種
 #   highlighted_index: 印を描く化学種の番号（find_species_at の戻り値）。None なら印を描かない。範囲外なら IndexError
 #   screen_width, screen_height: 窓の幅・高さ [pixel]
+#   lifted_index: マウスで持ち上げている化学種の番号（SpeciesDrag.get_held_index）。影を付けて最も手前に描く。
+#                 省略・None なら並びの順のまま。範囲外なら IndexError
 #   印はすべての円の後に描くので、後ろの円に隠れない。
-# 例: draw_species_list([vacancy, H_ads], 1, rl.get_screen_width(), rl.get_screen_height())
-fn draw_species_list(let species_list: list[Species], let highlighted_index: Option[int], let screen_width: int, let screen_height: int) -> None:
-    for species in species_list:
-        species.draw(screen_width, screen_height)
+# 例: draw_species_list([vacancy, H_ads], 1, rl.get_screen_width(), rl.get_screen_height(), 0)
+fn draw_species_list(let species_list: list[Species], let highlighted_index: Option[int], let screen_width: int, let screen_height: int, let lifted_index: Option[int] = None) -> None:
+    for species_index in range(len(species_list)):
+        if not is_same_index(lifted_index, species_index):
+            species_list[species_index].draw(screen_width, screen_height)
+    if lifted_index is not None:
+        species_list[lifted_index].draw_lift_shadow(screen_width, screen_height)
+        species_list[lifted_index].draw(screen_width, screen_height)
     if highlighted_index is not None:
         species_list[highlighted_index].draw_highlight_mark(screen_width, screen_height)
 
@@ -738,9 +856,11 @@ fn repulsion_force_on_species(let pushed_center: rl.Vector2, let other_center: r
 #   ① 各反応の、中心と各基質・生成物の間のばねの力と、化学種どうしの反発の力を足し合わせる
 #      （どちらも作用・反作用なので運動量の和は保たれる）
 #   ② すべての化学種と反応の中心について、力 → 速度 → 位置 の順に進める（Species / Reaction.move_by_force）
+#   held_index: マウスで持ち上げている化学種の番号（SpeciesDrag.get_held_index）。この化学種は動かさない（位置はマウスが決める）が、
+#               ほかの化学種・反応の中心にはばねと反発の力を及ぼす。省略・None ならすべて動かす
 #   反応の化学種が species_list に無ければ ValueError
 # 例: advance_spring_layout(species_pool, reactions, rl.get_frame_time(), rl.get_screen_width(), rl.get_screen_height())
-fn advance_spring_layout(mut species_list: list[Species], mut reactions: list[Reaction], let display_seconds: float, let screen_width: int, let screen_height: int) -> None:
+fn advance_spring_layout(mut species_list: list[Species], mut reactions: list[Reaction], let display_seconds: float, let screen_width: int, let screen_height: int, let held_index: Option[int] = None) -> None:
     let time_step = min(max(display_seconds, 0.0), MAX_SPRING_TIME_STEP)
     mut species_forces_x: list[float] = [0.0] * len(species_list)
     mut species_forces_y: list[float] = [0.0] * len(species_list)
@@ -765,6 +885,8 @@ fn advance_spring_layout(mut species_list: list[Species], mut reactions: list[Re
             species_forces_x[other_index] -= repulsion[0]
             species_forces_y[other_index] -= repulsion[1]
     for species_index in range(len(species_list)):
+        if is_same_index(held_index, species_index):
+            continue
         species_list[species_index].move_by_force(species_forces_x[species_index], species_forces_y[species_index], time_step, screen_width, screen_height)
     for reaction_index in range(len(reactions)):
         reactions[reaction_index].move_by_force(reaction_forces_x[reaction_index], reaction_forces_y[reaction_index], time_step, screen_width, screen_height)
