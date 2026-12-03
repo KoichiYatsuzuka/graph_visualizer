@@ -26,6 +26,9 @@ let h_ads_peaks = spc.PeakSet([
     spc.Absorption(spc.Wavelength(450.0), spc.Absorbance(0.8), spc.Wavelength(50.0)),
     spc.Absorption(spc.Wavelength(650.0), spc.Absorbance(0.5), spc.Wavelength(60.0))
 ])
+let c_peaks = spc.PeakSet([
+    spc.Absorption(spc.Wavelength(850.0), spc.Absorbance(0.6), spc.Wavelength(50.0))   # H_ads の 650 nm から 200 nm（半値全幅 60 nm の 3 倍以上）
+])
 
 mut vacancy = cg.Adsorbate(
     name = "vacancy",
@@ -42,6 +45,15 @@ mut H_ads = cg.Adsorbate(
     quantity = 1.0,
     color = rl.Color(230, 41, 55, 255),
     peak_set = h_ads_peaks
+)
+
+# C — H_ads の還元と H2 の酸化で生じる吸着種（⚠ 仮の化学種。実在の吸着種には対応させていない）
+mut C_ads = cg.Adsorbate(
+    name = "C",
+    pos = cg.Position(0.85, 0.15),
+    quantity = 0.0,
+    color = rl.Color(0, 158, 47, 255),
+    peak_set = c_peaks
 )
 
 mut H2_gas = cg.Solute(
@@ -61,14 +73,21 @@ mut proton = cg.Solute(
 )
 
 # 描く順（後ろほど手前）に並べた化学種。反応で量が変わるのはこの中の値（毎フレーム reaction_network.relax が書き換える）
-mut species_pool: list[cg.Species] = [vacancy, H_ads, H2_gas, proton]
+mut species_pool: list[cg.Species] = [vacancy, H_ads, C_ads, H2_gas, proton]
 
 # 素反応の Butler-Volmer 関係式のパラメータ（⚠ 動きを見るための仮の値。文献値・実測値ではない）
+#   平衡電位は互いに 0.1 V 離す（Volmer -0.1 V、H_ads → C 0.0 V、C ⇄ H2 +0.1 V）。この値と速度定数で、定常状態では
+#   負の電位で H_ads（-0.3 V で約 0.6）、0 V 付近で vacancy（約 0.96）、正の電位で C（+0.3 V で約 0.6）が最も多くなる
+#   （H+ = H2 = 1 の 1 次の反応として解いた値。Python で確かめた）
 const VOLMER_CENTER_POTENTIAL = -0.1        # Volmer 反応の平衡電位 [V]
 const VOLMER_K0 = 1.0                       # Volmer 反応の平衡電位での速度定数 [1/s]
-const HEYROVSKY_CENTER_POTENTIAL = 0.1      # Heyrovsky 反応の平衡電位 [V]
-const HEYROVSKY_K0 = 0.1                    # Heyrovsky 反応の平衡電位での速度定数 [1/s]
-const ELECTRON_TRANSFER_COEFFICIENT = 0.5   # 電荷移動係数 α（両反応で共通）
+# const HEYROVSKY_CENTER_POTENTIAL = 0.1      # Heyrovsky 反応の平衡電位 [V]（Heyrovsky 反応とともに外した）
+# const HEYROVSKY_K0 = 0.1                    # Heyrovsky 反応の平衡電位での速度定数 [1/s]
+const C_FROM_H_ADS_CENTER_POTENTIAL = 0.0   # H_ads → C の平衡電位 [V]
+const C_FROM_H_ADS_K0 = 0.1                 # H_ads → C の平衡電位での速度定数 [1/s]
+const C_TO_H2_CENTER_POTENTIAL = 0.1        # C ⇄ H2 の平衡電位 [V]
+const C_TO_H2_K0 = 1.0                      # C ⇄ H2 の平衡電位での速度定数 [1/s]
+const ELECTRON_TRANSFER_COEFFICIENT = 0.5   # 電荷移動係数 α（全反応で共通）
 
 # Volmer 反応: H+ + e- + * → H_ads（正反応 = 還元）
 let volmer_rate_coefficients = kn.butler_volmer_k_pair(VOLMER_CENTER_POTENTIAL, VOLMER_K0, ELECTRON_TRANSFER_COEFFICIENT)
@@ -80,18 +99,40 @@ mut volmer = cg.Reaction(
     cg.Position(0.3, 0.5)                   # 反応の中心（矢印がここを通る）
 )
 
-# Heyrovsky 反応: H_ads + H+ + e- → H2 + *（正反応 = 還元）
-let heyrovsky_rate_coefficients = kn.butler_volmer_k_pair(HEYROVSKY_CENTER_POTENTIAL, HEYROVSKY_K0, ELECTRON_TRANSFER_COEFFICIENT)
-mut heyrovsky = cg.Reaction(
+# Heyrovsky 反応: H_ads + H+ + e- → H2 + *（正反応 = 還元。逆反応は H2 の酸化による H_ads の生成）。C の反応に置き換えるため外した
+# let heyrovsky_rate_coefficients = kn.butler_volmer_k_pair(HEYROVSKY_CENTER_POTENTIAL, HEYROVSKY_K0, ELECTRON_TRANSFER_COEFFICIENT)
+# mut heyrovsky = cg.Reaction(
+#     [cg.Stoichiometry(H_ads, 1), cg.Stoichiometry(proton, 1)],
+#     [cg.Stoichiometry(H2_gas, 1), cg.Stoichiometry(vacancy, 1)],
+#     heyrovsky_rate_coefficients[0],
+#     heyrovsky_rate_coefficients[1],
+#     cg.Position(0.7, 0.5)
+# )
+
+# H_ads の還元で C を作る: H_ads + H+ + e- → C（正反応 = 還元。逆反応は C の酸化で H_ads に戻る）
+#   吸着種 1 つが吸着種 1 つに替わるので、吸着種の総和は変わらない
+let c_from_h_ads_rate_coefficients = kn.butler_volmer_k_pair(C_FROM_H_ADS_CENTER_POTENTIAL, C_FROM_H_ADS_K0, ELECTRON_TRANSFER_COEFFICIENT)
+mut c_from_h_ads = cg.Reaction(
     [cg.Stoichiometry(H_ads, 1), cg.Stoichiometry(proton, 1)],
+    [cg.Stoichiometry(C_ads, 1)],
+    c_from_h_ads_rate_coefficients[0],
+    c_from_h_ads_rate_coefficients[1],
+    cg.Position(0.7, 0.2)
+)
+
+# H2 の酸化で C を作る（逆反応）: C + H+ + e- → H2 + *（正反応 = 還元。逆反応 H2 + * → C + H+ + e- が H2 の酸化による C の生成）
+#   吸着種 1 つ（C）が空きサイト 1 つに替わるので、吸着種の総和は変わらない
+let c_to_h2_rate_coefficients = kn.butler_volmer_k_pair(C_TO_H2_CENTER_POTENTIAL, C_TO_H2_K0, ELECTRON_TRANSFER_COEFFICIENT)
+mut c_to_h2 = cg.Reaction(
+    [cg.Stoichiometry(C_ads, 1), cg.Stoichiometry(proton, 1)],
     [cg.Stoichiometry(H2_gas, 1), cg.Stoichiometry(vacancy, 1)],
-    heyrovsky_rate_coefficients[0],
-    heyrovsky_rate_coefficients[1],
+    c_to_h2_rate_coefficients[0],
+    c_to_h2_rate_coefficients[1],
     cg.Position(0.7, 0.5)
 )
 
 # 反応の並び。中心の位置・速度は cg.advance_spring_layout が毎フレーム書き換える（mut にしておく。let だと要素が不変になる）
-mut reactions: list[cg.Reaction] = [volmer, heyrovsky]
+mut reactions: list[cg.Reaction] = [volmer, c_from_h_ads, c_to_h2]
 let reaction_network = kn.ReactionNetwork(species_pool, reactions)   # 化学種と反応を番号で引く計算用の表（species_pool と同じ並び）
 
 # ---- 電位の時間変化 ----
@@ -133,8 +174,8 @@ const CURRENT_AXIS_LABEL = "j_F / (e- site^-1 s^-1)"       # 量が被覆率な�
 const QUANTITY_AXIS_LABEL = "quantity"
 const UNSELECTED_SPECIES_TITLE = "Quantity (click a species)"
 
-# 各反応の正反応 1 回が受け取る電子の数（reactions と同じ並び。Volmer・Heyrovsky とも 1 電子の還元）
-let reduction_electron_counts: list[int] = [1, 1]
+# 各反応の正反応 1 回が受け取る電子の数（reactions と同じ並び。Volmer・H_ads → C・C → H2 とも 1 電子の還元）
+let reduction_electron_counts: list[int] = [1, 1, 1]
 
 mut potential_history = tsp.RingSeries(HISTORY_FRAMES)       # 電位 [V]
 mut current_history = tsp.RingSeries(HISTORY_FRAMES)         # ファラデー電流（kn.faradaic_current。酸化が正）
@@ -149,8 +190,8 @@ mut plotted_species_index = NO_SELECTION     # 3 枚目に今描いている化�
 # 量 1 のときのスペクトルは spectrum_mixer を作るときに 1 回だけ計算しておく（毎フレームは 量 × スペクトル の和だけ）。
 # ⚠ 波長の範囲・吸光度の範囲は仮の値（ピークがすべて入り、吸光度の和が 1 を超えない範囲）
 const SPECTRUM_WAVELENGTH_MIN = 200.0        # 横軸の左端 [nm]
-const SPECTRUM_WAVELENGTH_MAX = 800.0        # 横軸の右端 [nm]
-const SPECTRUM_WAVELENGTH_STEP = 2.0         # 波長の刻み [nm]（301 点。最も細いピークの半値全幅 40 nm に 20 点）
+const SPECTRUM_WAVELENGTH_MAX = 1000.0       # 横軸の右端 [nm]（C の 850 nm のピークが入るよう 800 から広げた）
+const SPECTRUM_WAVELENGTH_STEP = 2.0         # 波長の刻み [nm]（401 点。最も細いピークの半値全幅 40 nm に 20 点）
 const SPECTRUM_ABSORBANCE_MIN = 0.0          # 縦軸の下端
 const SPECTRUM_ABSORBANCE_MAX = 1.0          # 縦軸の上端
 
